@@ -1,5 +1,9 @@
 import requests
 from langchain_core.documents import Document
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+
+
+
 DOCS_BASE = "https://docs.langchain.com"
 
 # Curated LangChain OSS pages for this tutorial. Expand this list or parse
@@ -45,3 +49,15 @@ def get_langchain_document(doc_paths: list[str] | None = None):
 
 docs = get_langchain_document()
 print(f"Loaded {len(docs)} documentation pages.")
+
+def splitte_documents(docs: list[Document]):
+
+
+    splitter = RecursiveCharacterTextSplitter(chunk_size=500, chunk_overlap=100)
+    chunks = splitter.split_documents(docs)
+
+    return chunks
+
+chunks = splitte_documents(docs)
+print(f'Split documentation into {len(chunks)} chunks.')
+
