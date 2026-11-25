@@ -13,6 +13,7 @@ import uuid
 import traceback
 
 collection_name = 'langchain_docs'
+url = 'http://localhost:6333'
 
 CHUNK_SIZE = 1000
 CHUNK_OVERLAP = CHUNK_SIZE // 5
@@ -46,14 +47,16 @@ class Indexing:
 
     def add_chunks_to_db(self, vector, chunks):
         
-        metadata = [data.metadata for data in chunks]
         try:
             self.client.upsert(
                 collection_name=collection_name, 
                 points=models.Batch(
                     ids=[uuid5(namespace=uuid.NAMESPACE_URL, name=f"{chunk.page_content}\x00{chunk.metadata["source"]}") for chunk in chunks],
                     vectors=vector,
-                    payloads=metadata
+                    payloads = [
+                {"page_content": chunk.page_content, **chunk.metadata}
+                for chunk in chunks
+                ]
                 ),
                 wait=True
                         )
@@ -75,11 +78,9 @@ class Indexing:
         print('2. Файлы разбиты на chunks')
         vectors = self.get_embeddings(chunks=chunks)
         print('3. Преобразование в векторы')
-
-
         self.add_chunks_to_db(vector=vectors, chunks=chunks)
         print('4. Встраивание в БД')
 
 
-indexing = Indexing(url='http://localhost:6333', collection_name=collection_name)
+indexing = Indexing(url=url, collection_name=collection_name)
 indexing.run()
