@@ -51,7 +51,7 @@ class Indexing:
             self.client.upsert(
                 collection_name=collection_name, 
                 points=models.Batch(
-                    ids=[uuid5(namespace=uuid.UUID(collection_name), name=chunk.page_content + chunk.metadata["source"]) for chunk in chunks],
+                    ids=[uuid5(namespace=uuid.NAMESPACE_URL, name=f"{chunk.page_content}\x00{chunk.metadata["source"]}") for chunk in chunks],
                     vectors=vector,
                     payloads=metadata
                 ),
@@ -70,10 +70,15 @@ class Indexing:
     def run(self):
         
         docs = Prossesing_docs().load_docs()
+        print('1. Файлы открыты')
         chunks = self.splitting_documents(docs=docs)
+        print('2. Файлы разбиты на chunks')
         vectors = self.get_embeddings(chunks=chunks)
+        print('3. Преобразование в векторы')
+
 
         self.add_chunks_to_db(vector=vectors, chunks=chunks)
+        print('4. Встраивание в БД')
 
 
 indexing = Indexing(url='http://localhost:6333', collection_name=collection_name)
