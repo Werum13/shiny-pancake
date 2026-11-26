@@ -30,7 +30,7 @@ class RetrivedArgumentGeneration:
         ).points
         return response
 
-    def generate_answer(self, chunks) -> str:
+    def generate_answer(self, chunks):
         context = "\n\n".join(
             f"[{i}] source={p.payload.get('source', '?')}\n"
             f"{' '.join(p.payload.get('page_content', '').split())}"
@@ -42,7 +42,7 @@ class RetrivedArgumentGeneration:
             ("human", f"Вопрос: {self.query}\n\nФрагменты:\n{context}"),
         ]
         response = model.invoke(messages)
-        return response.text
+        return response
 
     def main(self, query):
         relevant_chunks = self.retriver(query=query)
@@ -50,6 +50,6 @@ class RetrivedArgumentGeneration:
 
         return answer
 
-rag = RetrivedArgumentGeneration(url=url, collection_name=collection_name)
-answer = rag.main(query='What are Agents?')
-print(answer)
+# rag = RetrivedArgumentGeneration(url=url, collection_name=collection_name)
+# answer = rag.main(query=input('Human query: '))
+# print(answer)
