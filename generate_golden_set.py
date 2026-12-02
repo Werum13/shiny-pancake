@@ -23,7 +23,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-collection_name = 'langchain_docs'
+collection_name = os.getenv('COLECTION_NAME')
 url = 'http://localhost:6333'
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
@@ -105,20 +105,15 @@ async def main():
             generator = TestsetGenerator(llm=ragas_llm, embedding_model=ragas_emb, knowledge_graph=kg)
         
 
-            # distribution = [
-            #     (SingleHopSpecificQuerySynthesizer(llm=ragas_llm), 1.0)
-                
-            # ]
-
-        #(MultiHopSpecificQuerySynthesizer(llm=ragas_llm), 0.5)
-
-
-
+            distribution = [
+                (SingleHopSpecificQuerySynthesizer(llm=ragas_llm), 0.5),
+                (MultiHopSpecificQuerySynthesizer(llm=ragas_llm), 0.5)
+            ]
 
             testset = generator.generate_with_chunks(
-                chunks=documents[:5],
+                chunks=documents,
                 testset_size=20,
-                
+                query_distribution=distribution,
                 run_config=RunConfig(max_workers=2, timeout=300),
                 raise_exceptions=False,
                 
@@ -132,7 +127,7 @@ async def main():
         df = testset.to_pandas()
         logger.info("Генерация успешно завершена!")
 
-        df.to_csv('testset.csv', index=False)
+        df.to_csv('testset_v3.csv', index=False)
         logger.info(f"Golden Set сохранен")
 
     except Exception as e:
