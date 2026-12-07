@@ -9,3 +9,13 @@ wheels/
 
 # Virtual environments
 .venv
+
+# Cached RAG index
+.cache/
+
+# Local vector store and experiment artifacts
+qdrant_storage/
+mlartifacts/
+mlflow.db
+mlruns/
+.DS_Store

@@ -11,12 +11,18 @@ from uuid import uuid5
 import uuid
 
 import traceback
+import logging
 
-collection_name = 'langchain_docs'
+import os
+
+collection_name = os.getenv('COLECTION_NAME')
 url = 'http://localhost:6333'
 
 CHUNK_SIZE = 1000
 CHUNK_OVERLAP = CHUNK_SIZE // 5
+
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+logger = logging.getLogger(__name__)
 
 class Indexing:
 
@@ -73,14 +79,14 @@ class Indexing:
     def run(self):
         
         docs = Prossesing_docs().load_docs()
-        print('1. Файлы открыты')
+        logger.info(f'Файлы открыты: {len(docs)}')
         chunks = self.splitting_documents(docs=docs)
-        print('2. Файлы разбиты на chunks')
+        logger.info(f'Файлы разбиты на chunks: {len(chunks)}')
         vectors = self.get_embeddings(chunks=chunks)
-        print('3. Преобразование в векторы')
+        logger.info('Преобразование в векторы')
         self.add_chunks_to_db(vector=vectors, chunks=chunks)
-        print('4. Встраивание в БД')
+        logger.info('Встраивание в БД')
 
-
-indexing = Indexing(url=url, collection_name=collection_name)
-indexing.run()
+if __name__ == '__main__':
+    indexing = Indexing(url=url, collection_name=collection_name)
+    indexing.run()

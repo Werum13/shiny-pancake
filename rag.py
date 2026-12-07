@@ -10,6 +10,14 @@ from langsmith.run_helpers import get_current_run_tree
 from langchain.agents import create_agent
 from langchain.tools import tool
 
+from langchain_classic.retrievers import ContextualCompressionRetriever
+
+from langchain_community.document_compressors import FlashrankRerank
+from langchain_core.documents import Document
+
+
+from langchain_cohere import CohereRerank
+
 load_dotenv()
 
 collection_name = os.getenv('COLECTION_NAME')
@@ -46,11 +54,16 @@ class RetrivedArgumentGeneration:
         )
 
         self.retiver_content: dict = {}
+
+
     @traceable(name='rag_query', run_type='chain')
-    async def retriver(self, question: str, top_k: int = 20):
+    async def retriver(self, question: str, top_k: int = 50):
         """Один вызов = ответ + документы. Формат диктует пример Ragas."""
         top_k = top_k or self.top_k
         client = AsyncQdrantClient(url=self.url, timeout=15)
+
+        reranker = FlashrankRerank(model="ms-marco-MiniLM-L-12-v2", top_n=20)
+
         try:
             vector = await self.embeddings.aembed_query(question)
             response = await client.query_points(
@@ -63,35 +76,36 @@ class RetrivedArgumentGeneration:
         finally:
             await client.close()
 
+        documents = [
+            Document(
+                page_content=''.join(p.payload.get('page_content', '')),
+                metadata={'source': p.payload.get('source', ''),
+                          'score': p.score
+                          }
+            ) for p in points
+        ]
+
+
+        compression_docs = await reranker.acompress_documents(documents=documents, query=question)
+
         context = "\n\n".join(
-            f"[{i}] source={p.payload.get('source', '?')}\n"
-            f"{' '.join(p.payload.get('page_content', '').split())}"
-            for i, p in enumerate(points, start=1)
+            f"[{i}] source={doc.metadata.get('source', '?')}\n"
+            f"{doc.page_content}"
+            for i, doc in enumerate(compression_docs, start=1)
         )
 
         content = f"Вопрос: {question}\n\nФрагменты:\n{context}"
 
-        # a = {'run_id': str(run.id) if run is not None else None,
-        #     "retrieved_documents": [
-        #         {
-        #             "content": p.payload.get("page_content", ""),
-        #             "metadata": {"source": p.payload.get("source", "")},
-        #             "score": p.score,
-        #         }
-        #         for p in points
-        #     ],}
 
         self.retiver_content = {
             "retrieved_documents": [
                 {
-                    "content": p.payload.get("page_content", ""),
-                    "metadata": {"source": p.payload.get("source", "")},
-                    "score": p.score,
+                    "content": doc.page_content,
+                    "metadata": doc.metadata,
                 }
-                for p in points
-            ],}
 
-        
+                for doc in compression_docs
+            ],}
 
         return content        
 

@@ -28,9 +28,9 @@ from ragas.embeddings import embedding_factory
 
 from rag import RetrivedArgumentGeneration
 
-DATASET_NAME = "lc-rag-golden-v2"
+DATASET_NAME = "lc-rag-golden-v3"
 TOP_K = 10
-LIMIT_ROWS = 20
+LIMIT_ROWS = 5
 
 
 def build_judge():
@@ -100,11 +100,11 @@ async def main():
 
     rag = RetrivedArgumentGeneration(
         url="http://localhost:6333",
-        collection_name="langchain_docs",
+        collection_name = str(os.getenv('COLECTION_NAME')),
     )
 
     async def target(inputs: dict) -> dict:
-        out = await rag.query(inputs["question"], top_k=TOP_K)
+        out = await rag.agent(inputs["question"])
         return {
             "answer": out["answer"],
             "contexts": [d["content"] for d in out["retrieved_documents"]],
