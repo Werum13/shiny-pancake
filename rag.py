@@ -12,11 +12,21 @@ from langchain.tools import tool
 
 from langchain_classic.retrievers import ContextualCompressionRetriever
 
-from langchain_community.document_compressors import FlashrankRerank
+# from langchain_community.document_compressors import FlashrankRerank
 from langchain_core.documents import Document
+
+from pydantic import BaseModel, Field
+from typing import Literal
+
+import asyncio
+
+
+from typesafe_sdk import AsyncTypeSafeClient, Noul, TypeSafeError
+
 
 
 from langchain_cohere import CohereRerank
+
 
 load_dotenv()
 
@@ -27,6 +37,8 @@ SYSTEM = (
     "Ты отвечаешь на вопросы по документации LangChain. "
     "Используй ТОЛЬКО фрагменты ниже. Если ответа в них нет — так и скажи. "
     "Отвечай отвечай на языке источника"
+
+
 )
 
 
@@ -55,6 +67,51 @@ class RetrivedArgumentGeneration:
 
         self.retiver_content: dict = {}
 
+        self.jev_client = AsyncTypeSafeClient(
+            api_key=os.getenv("OPENAI_API_KEY"),
+            base_url=os.getenv('BASE_URL'),
+            model='typesafe/jev-1.14'
+        )
+
+    async def correctly_chunk(self, docs:list[Document], query:str) -> list[Document]:
+        QUESTINS = {
+            'correction': Noul(instructions='ты должен сопоставить вопрос с переданным чанком и вынести вердикт: "yes" - если чанк содержит прямые сведения для ответа на вопрос, "no" в противном случае')
+        }
+
+        async def trige(doc: Document):
+
+            content = """
+            QUETION: {quetion},
+            CONTEXT: {context}
+            """.format(quetion=query, context=doc.page_content) 
+            
+
+            try:
+                resp = await self.jev_client.system_one(state=content, questions=QUESTINS)
+
+            except TypeSafeError:
+                return 0.0
+
+            score = resp.answers['correction'].noul
+
+            return doc, score
+
+        result = await asyncio.gather(
+            *(
+            trige(doc=doc) 
+            for doc in docs
+            )
+        )
+
+        result.sort(key=lambda x: x[1], reverse=True)
+
+        corrective_docs = [doc for doc, score in result if score >= 0.7]
+
+        return corrective_docs
+        
+
+
+
 
     @traceable(name='rag_query', run_type='chain')
     async def retriver(self, question: str, top_k: int = 50):
@@ -62,7 +119,9 @@ class RetrivedArgumentGeneration:
         top_k = top_k or self.top_k
         client = AsyncQdrantClient(url=self.url, timeout=15)
 
-        reranker = FlashrankRerank(model="ms-marco-MiniLM-L-12-v2", top_n=20)
+        
+
+        # reranker = FlashrankRerank(model="ms-marco-MiniLM-L-12-v2", top_n=10)
 
         try:
             vector = await self.embeddings.aembed_query(question)
@@ -84,14 +143,19 @@ class RetrivedArgumentGeneration:
                           }
             ) for p in points
         ]
+        print('-' * 50)
+        print(len(documents))
 
+        documents = await self.correctly_chunk(docs=documents, query=question)
+        print(len(documents))
+        print('-' * 50)
 
-        compression_docs = await reranker.acompress_documents(documents=documents, query=question)
+        # compression_docs = await reranker.acompress_documents(documents=documents, query=question)
 
         context = "\n\n".join(
             f"[{i}] source={doc.metadata.get('source', '?')}\n"
             f"{doc.page_content}"
-            for i, doc in enumerate(compression_docs, start=1)
+            for i, doc in enumerate(documents, start=1)
         )
 
         content = f"Вопрос: {question}\n\nФрагменты:\n{context}"
@@ -104,7 +168,7 @@ class RetrivedArgumentGeneration:
                     "metadata": doc.metadata,
                 }
 
-                for doc in compression_docs
+                for doc in documents
             ],}
 
         return content        
