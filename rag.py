@@ -1,55 +1,44 @@
+"""Ответы по документации LangChain: Qdrant → JEV → агент."""
+
+import argparse
+import asyncio
 import os
 
 from dotenv import load_dotenv
-from langchain_openai import ChatOpenAI, OpenAIEmbeddings
-from qdrant_client import AsyncQdrantClient
-
-from langsmith import traceable
-from langsmith.run_helpers import get_current_run_tree
-
 from langchain.agents import create_agent
 from langchain.tools import tool
-
-from langchain_classic.retrievers import ContextualCompressionRetriever
-
-# from langchain_community.document_compressors import FlashrankRerank
 from langchain_core.documents import Document
-
-from pydantic import BaseModel, Field
-from typing import Literal
-
-import asyncio
-
-
-from typesafe_sdk import AsyncTypeSafeClient, Noul, TypeSafeError
-
-
-
-from langchain_cohere import CohereRerank
-
+from langchain_core.messages import ToolMessage
+from langchain_openai import ChatOpenAI, OpenAIEmbeddings
+from langsmith import traceable
+from langsmith.run_helpers import get_current_run_tree
+from qdrant_client import AsyncQdrantClient
+from typesafe_sdk import AsyncTypeSafeClient, Noul
 
 load_dotenv()
 
-collection_name = os.getenv('COLECTION_NAME')
-url = "http://localhost:6333"
-
+CHAT_MODEL = "deepseek-v4.1-flash-1017"
+EMBEDDING_MODEL = "embeddinggemma-300m"
+QDRANT_URL = "http://localhost:6333"
 SYSTEM = (
     "Ты отвечаешь на вопросы по документации LangChain. "
-    "Используй ТОЛЬКО фрагменты ниже. Если ответа в них нет — так и скажи. "
-    "Отвечай отвечай на языке источника"
-
-
+    "Перед ответом вызови инструмент поиска. Используй только найденные фрагменты. "
+    "Если в них нет ответа, так и скажи. Отвечай на английском."
 )
 
 
-class RetrivedArgumentGeneration:
-
-    def __init__(self, url: str, collection_name: str, top_k: int = 20):
+class RAG:
+    def __init__(
+        self, url: str, collection_name: str, top_k: int = 50, rerank_k: int = 10
+    ):
+        if not 0 < rerank_k <= top_k:
+            raise ValueError("Ожидается 0 < rerank_k <= top_k")
         self.url = url
         self.collection_name = collection_name
         self.top_k = top_k
+        self.rerank_k = rerank_k
         self.embeddings = OpenAIEmbeddings(
-            model="embeddinggemma-300m",
+            model=EMBEDDING_MODEL,
             api_key=os.getenv("OPENAI_API_KEY_EMBEDDING"),
             base_url=os.getenv("BASE_URL"),
             check_embedding_ctx_length=False,
@@ -57,79 +46,75 @@ class RetrivedArgumentGeneration:
             timeout=60,
         )
         self.llm = ChatOpenAI(
-            model="deepseek-v4.1-flash-1017",
+            model=CHAT_MODEL,
             api_key=os.getenv("OPENAI_API_KEY"),
             base_url=os.getenv("BASE_URL"),
             timeout=120,
             max_retries=3,
-            extra_body={"reasoning_effort": "none"},   # не тратить токены на thinking
+            extra_body={"reasoning_effort": "none"},
         )
-
-        self.retiver_content: dict = {}
 
         self.jev_client = AsyncTypeSafeClient(
             api_key=os.getenv("OPENAI_API_KEY"),
-            base_url=os.getenv('BASE_URL'),
-            model='typesafe/jev-1.14'
+            base_url=os.getenv("BASE_URL"),
+            model="typesafe/jev-1.14",
         )
 
-    async def correctly_chunk(self, docs:list[Document], query:str) -> list[Document]:
-        QUESTINS = {
-            'correction': Noul(instructions='ты должен сопоставить вопрос с переданным чанком и вынести вердикт: "yes" - если чанк содержит прямые сведения для ответа на вопрос, "no" в противном случае')
-        }
+    async def rerank(
+        self, docs: list[Document], query: str, batch_size: int = 10
+    ) -> list[Document]:
+        """Оценка JEV отфильтровывает слабые совпадения после векторного поиска."""
+        semaphore = asyncio.Semaphore(2)
 
-        async def trige(doc: Document):
+        async def process_batch(batch: list[Document]):
+            state = {
+                "query": query,
+                "documents": [
+                    {
+                        "id": f"doc_{i}",
+                        "content": doc.page_content
+                    }
+                    for i, doc in enumerate(batch)
+                ]
+            }
 
-            content = """
-            QUETION: {quetion},
-            CONTEXT: {context}
-            """.format(quetion=query, context=doc.page_content) 
-            
+            questions = {
+                f"doc_{i}": Noul(
+                    instructions=(
+                        f"Оцени только документ doc_{i} "
+                        "из переданного списка. "
+                        "Насколько он содержит прямые сведения "
+                        "для ответа на query? "
+                        "Оцени вероятность релевантности от 0 до 1."
+                    )
+                )
+                for i in range(len(batch))
+            }
 
-            try:
-                resp = await self.jev_client.system_one(state=content, questions=QUESTINS)
+            async with semaphore:
+                resp = await self.jev_client.system_one(state=state, questions=questions)
+            return [
+                (doc, resp.nouls[f"doc_{i}"].noul)
+                for i, doc in enumerate(batch)
+            ]
 
-            except TypeSafeError:
-                return 0.0
+        batches = [docs[i:i + batch_size] for i in range(0, len(docs), batch_size)]
+        results = await asyncio.gather(*(process_batch(batch) for batch in batches))
+        scored_docs = [item for batch_result in results for item in batch_result]
+        scored_docs.sort(key=lambda x: x[1], reverse=True)
+        return [doc for doc, score in scored_docs if score >= 0.7][:self.rerank_k]
 
-            score = resp.answers['correction'].noul
-
-            return doc, score
-
-        result = await asyncio.gather(
-            *(
-            trige(doc=doc) 
-            for doc in docs
-            )
-        )
-
-        result.sort(key=lambda x: x[1], reverse=True)
-
-        corrective_docs = [doc for doc, score in result if score >= 0.7]
-
-        return corrective_docs
-        
-
-
-
-
-    @traceable(name='rag_query', run_type='chain')
-    async def retriver(self, question: str, top_k: int = 50):
-        """Один вызов = ответ + документы. Формат диктует пример Ragas."""
-        top_k = top_k or self.top_k
+    @traceable(name="rag_query", run_type="chain")
+    async def retrieve(self, question: str) -> tuple[str, list[dict]]:
+        """Search LangChain documentation for passages that answer the question."""
         client = AsyncQdrantClient(url=self.url, timeout=15)
-
-        
-
-        # reranker = FlashrankRerank(model="ms-marco-MiniLM-L-12-v2", top_n=10)
-
         try:
             vector = await self.embeddings.aembed_query(question)
             response = await client.query_points(
                 collection_name=self.collection_name,
                 query=vector,
                 with_payload=True,
-                limit=top_k,
+                limit=self.top_k,
             )
             points = response.points
         finally:
@@ -137,87 +122,65 @@ class RetrivedArgumentGeneration:
 
         documents = [
             Document(
-                page_content=''.join(p.payload.get('page_content', '')),
-                metadata={'source': p.payload.get('source', ''),
-                          'score': p.score
-                          }
-            ) for p in points
+                page_content="".join(p.payload.get("page_content", "")),
+                metadata={"source": p.payload.get("source", ""), "score": p.score},
+            )
+            for p in points
         ]
-        print('-' * 50)
-        print(len(documents))
-
-        documents = await self.correctly_chunk(docs=documents, query=question)
-        print(len(documents))
-        print('-' * 50)
-
-        # compression_docs = await reranker.acompress_documents(documents=documents, query=question)
-
+        documents = await self.rerank(documents, question)
         context = "\n\n".join(
-            f"[{i}] source={doc.metadata.get('source', '?')}\n"
-            f"{doc.page_content}"
+            f"[{i}] source={doc.metadata['source']}\n{doc.page_content}"
             for i, doc in enumerate(documents, start=1)
         )
+        return f"Вопрос: {question}\n\nФрагменты:\n{context}", [
+            {"content": doc.page_content, "metadata": doc.metadata}
+            for doc in documents
+        ]
 
-        content = f"Вопрос: {question}\n\nФрагменты:\n{context}"
-
-
-        self.retiver_content = {
-            "retrieved_documents": [
-                {
-                    "content": doc.page_content,
-                    "metadata": doc.metadata,
-                }
-
-                for doc in documents
-            ],}
-
-        return content        
-
-
-    async def agent(self, question: str):
-
+    async def agent(self, question: str) -> dict:
         run = get_current_run_tree()
+        retriever = tool(self.retrieve, response_format="content_and_artifact")
+        graph = create_agent(model=self.llm, tools=[retriever], system_prompt=SYSTEM)
+        inputs = {"messages": [{"role": "user", "content": question}]}
+        result = await graph.ainvoke(inputs)
 
-        retriever_tool = tool(self.retriver)
-
-        graph = create_agent(
-            model=self.llm,
-            tools=[retriever_tool],
-            system_prompt=SYSTEM,
-        )
-
-        inputs = {
-            "messages": [
-                {"role": "user", "content": question}
-            ]
+        # Артефакты принадлежат конкретному запуску, даже если вопросы идут параллельно.
+        messages = result["messages"]
+        documents = [
+            doc
+            for message in messages
+            if isinstance(message, ToolMessage) and message.name == retriever.name
+            for doc in (message.artifact or [])
+        ]
+        return {
+            "answer": messages[-1].text,
+            "retrieved_documents": documents,
+            "run_id": str(run.id) if run is not None else None,
         }
 
 
-        final_text = ""
+# Старые ноутбуки импортировали класс под этим именем.
+RetrivedArgumentGeneration = RAG
 
-        async for chunk in graph.astream(inputs, stream_mode="updates"):
-            if "model" in chunk:
-                message = chunk["model"]["messages"][-1]
 
-                if message.type == "ai":
-                    final_text = message.content
+async def main(question: str):
+    rag = RAG(QDRANT_URL, os.environ["COLECTION_NAME"])
+    try:
+        result = await rag.agent(question)
+    finally:
+        await rag.jev_client.aclose()
 
- 
-        return self.retiver_content | {
-            "answer": final_text,
-            'run_id': str(run.id) if run is not None else None,
-        }
-    
-if __name__ == '__main__':
-    import asyncio
+    print(result["answer"])
+    sources = dict.fromkeys(d["metadata"]["source"] for d in result["retrieved_documents"])
+    for source in sources:
+        if source:
+            print(f"- {source}")
 
-    rag = RetrivedArgumentGeneration(
-        collection_name=str(collection_name),
-        url=url
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "question", nargs="?", default="How does create_agent function as a harness in LangChain?"
     )
-
-    asyncio.run(
-        rag.agent(
-            question="How does create_agent function as a harness in LangChain?"
-        )
-    )
+    args = parser.parse_args()
+    asyncio.run(main(args.question))

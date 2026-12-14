@@ -1,95 +1,57 @@
-# LangRAG pet — RAG по документации LangChain
+# LangRAG — поиск ответов по документации LangChain
 
-Учебный pet-проект: полный конвейер RAG «с нуля до метрик» — от скачивания
-документации LangChain до оценки качества ответов метриками RAGAS.
+Учебный RAG-проект: задаю вопрос про LangChain, LangGraph или Deep Agents и получаю ответ с фрагментами документации, на которых он основан. На одном и том же наборе вопросов можно проверять отдельно поиск и качество ответа.
 
-## Что внутри
+## Как это работает
 
-- **Загрузка и очистка документации** — страницы `docs.langchain.com` качаются
-  как markdown, чистятся от разметки и кэшируются в `live_docs.json`.
-- **Индексация** — чанкинг, эмбеддинги через OpenAI-совместимый эндпоинт и
-  запись в локальный Qdrant (768 измерений, `Distance.DOT`).
-- **Agentic RAG** — агент `create_agent` с retrieval-инструментом и реранкером
-  FlashRank поверх векторного поиска.
-- **Синтетический golden set** — RAGAS `KnowledgeGraph` + `TestsetGenerator`,
-  граф строится порциями и сохраняется на диск (возобновляемый прогон).
-- **Оценка качества** — шесть метрик RAGAS, логирование прогонов в LangSmith
-  и MLflow.
-
-## Стек
-
-`uv` · `langchain` / `langchain-openai` · `qdrant-client` · `ragas` ·
-`langsmith` · `mlflow` · `flashrank` · `pandas`
-
-Модели: генерация и judge — `deepseek-v4.1-flash-1017`,
-эмбеддинги — `embeddinggemma-300m` (768 измерений).
-
-## Установка
-
-```bash
-uv sync
-```
-
-Локальный Qdrant:
-
-```bash
-docker run -p 6333:6333 -v "$(pwd)/qdrant_storage:/qdrant/storage" qdrant/qdrant
-```
-
-Создайте `.env` (в репозиторий он не попадает):
-
-```dotenv
-OPENAI_API_KEY=
-OPENAI_API_KEY_EMBEDDING=
-BASE_URL=
-EMBEDDING_MODEL=embeddinggemma-300m
-BASE_MODEL=deepseek-v4.1-flash-1017
-COLECTION_NAME=langchain_docs
-
-LANGSMITH_TRACING=true
-LANGSMITH_API_KEY=
-LANGSMITH_PROJECT=lang-rag-pet
-```
+- **Индекс.** Markdown-страницы очищаются и сохраняются в `live_docs.json`. Для индекса текст разбивается на чанки по 1000 символов с перекрытием 200; в Qdrant вместе с вектором сохраняется URL страницы.
+- **Поиск.** Qdrant отбирает кандидатов, JEV переоценивает их релевантность. По умолчанию из 50 кандидатов остаётся до 10 фрагментов с оценкой от 0,7.
+- **Ответ.** Агент LangChain вызывает поиск как инструмент. В подсказке я ограничиваю его найденными фрагментами; CLI выводит ответ и ссылки на извлечённые страницы. Список источников показывает, что получил агент, но сам по себе не доказывает правильность ответа.
 
 ## Запуск
 
+Нужны Python 3.13, `uv`, Docker и ключи провайдера. Текущая конфигурация использует `embeddinggemma-300m` (768 измерений), `deepseek-v4.1-flash-1017` и `typesafe/jev-1.14`. Указанный в `BASE_URL` сервис должен поддерживать эти модели и API JEV; одного произвольного OpenAI-совместимого эндпоинта может быть недостаточно.
+
 ```bash
-uv run processing_docs.py     # скачать и очистить документацию -> live_docs.json
-uv run vector_db.py           # чанкинг + эмбеддинги + запись в Qdrant
-uv run generate_golden_set.py # построить граф и сгенерировать golden set
-uv run run_eval.py            # прогнать оценку и залогировать её в LangSmith
-uv run rag.py                 # пример запроса к агенту
+uv sync --locked
+test -f .env || cp .env.example .env
+# Заполните BASE_URL и ключи в .env
+
+docker run --rm --name langrag-qdrant \
+  -p 127.0.0.1:6333:6333 -v langrag-qdrant:/qdrant/storage qdrant/qdrant
+
+# В другом терминале, из корня проекта:
+uv run --locked vector_db.py
+uv run --locked rag.py "How do I add tools to a LangChain agent?"
 ```
 
-## Структура
+Снимок страниц уже в репозитории. Чтобы догрузить отсутствующие страницы, запустите `uv run --locked processing_docs.py` до индексации. Если меняете модель эмбеддингов, используйте одну и ту же модель для индекса и запросов и пересоздайте индекс.
+
+## Проверка качества
+
+Для офлайн-проверок не нужны ключи или сервер Qdrant:
+
+```bash
+uv run --locked python -m unittest discover -s tests -v
+```
+
+Для полной оценки нужны запущенный индекс, доступ к модельным API и `LANGSMITH_API_KEY`. Команды ниже берут одинаковые 20 строк из `testset_v3.csv` и сравнивают два предела реранжирования:
+
+```bash
+uv run --locked run_eval.py --limit 20 --top-k 5
+uv run --locked run_eval.py --limit 20 --top-k 10
+```
+
+Для поиска смотрю на полноту контекста и на то, насколько высоко в выдаче оказываются нужные фрагменты. Для ответа смотрю на соответствие эталону и на то, подтверждается ли он переданным контекстом. Исторические результаты относятся к прежним конфигурациям; не выдаю их за метрики текущего JEV.
+
+## Где что лежит
 
 | Файл | Назначение |
 |---|---|
-| `models.py` | общие экземпляры LLM и эмбеддингов |
-| `processing_docs.py` | загрузка, очистка и кэширование документации |
-| `vector_db.py` | чанкинг и индексация в Qdrant |
-| `rag.py` | ретривер + реранкер + агент |
-| `generate_golden_set.py` | синтетический датасет через RAGAS KnowledgeGraph |
-| `run_eval.py` | оценка в LangSmith (6 метрик RAGAS) |
-| `evalution.py` | альтернативный прогон оценки через RAGAS `experiment` + MLflow |
-| `testset*.csv` | версии golden set |
-| `test.ipynb` | анализ результатов |
+| `processing_docs.py`, `vector_db.py` | Подготовка страниц и индексация |
+| `rag.py` | Векторный поиск, реранжирование и агент |
+| `run_eval.py`, `testset_v3.csv` | Основной запуск оценки и набор вопросов |
+| `generate_golden_set.py`, `kg.json` | Эксперимент с построением графа для синтетических вопросов |
+| `evalution.py`, ноутбуки | Ранние эксперименты, не нужны для запуска |
 
-## Метрики
-
-Один из прогонов на `testset.csv` (top-k = 10):
-
-| Метрика | Значение |
-|---|---|
-| context_recall | 0.75 |
-| context_precision | 0.50 |
-| context_entity_recall | 0.43 |
-
-Полный набор (faithfulness, answer_relevancy, answer_correctness) считается
-в `run_eval.py` и логируется в LangSmith.
-
-## Замечания
-
-- `.env`, `.venv`, `qdrant_storage/` и артефакты MLflow в репозиторий не
-  коммитятся.
-- Проект учебный: история коммитов — это дневник инженерных решений и откатов.
+Проект и основную реализацию написал Кирилл Липин. ИИ помогал с консультациями, отдельными правками и подготовкой репозитория.
